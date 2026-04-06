@@ -27,6 +27,14 @@ class Settings(BaseSettings):
 
     # Lineup inference
     lineup_lookahead_stints: int = 2
+    lineup_use_state_machine: bool = True
+    lineup_lookahead_fallback: bool = True
+
+    # Optional CSV: columns event_type, pipeline_role, notes
+    event_roles_path: Path | None = None
+
+    # Split windows (days) for date-based rolling validation
+    split_val_window_days: int = 21
 
     # KenPom (placeholder for downstream integration)
     kenpom_username: str | None = None

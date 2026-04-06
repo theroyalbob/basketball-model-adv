@@ -4,8 +4,10 @@ from pathlib import Path
 
 from bbgamble.config import get_settings
 from bbgamble.features.stint_features import build_stint_features
+from bbgamble.features.transitions import build_stint_transition_counts
 from bbgamble.io.paths import ensure_dirs
 from bbgamble.io.parquet import read_parquet, write_parquet
+from bbgamble.metadata.games_meta import build_games_meta_from_curated_events
 from bbgamble.pbp.stints import build_stints_and_lineups
 
 
@@ -28,7 +30,10 @@ def build_features() -> None:
         season = int(p.parent.name.split("=")[-1])
 
         stints, stints_lineups = build_stints_and_lineups(
-            events, lookahead_stints=s.lineup_lookahead_stints
+            events,
+            lookahead_stints=s.lineup_lookahead_stints,
+            use_state_machine=s.lineup_use_state_machine,
+            lookahead_fallback=s.lineup_lookahead_fallback,
         )
         write_parquet(stints, features_dir / "stints" / f"season_start={season}" / "stints.parquet")
         write_parquet(
@@ -41,3 +46,14 @@ def build_features() -> None:
             feat,
             features_dir / "stint_features" / f"season_start={season}" / "stint_features.parquet",
         )
+
+        trans = build_stint_transition_counts(
+            events=events, stints=stints, event_roles_path=s.event_roles_path
+        )
+        write_parquet(
+            trans,
+            features_dir / "stint_transitions" / f"season_start={season}" / "stint_transitions.parquet",
+        )
+
+    gm = build_games_meta_from_curated_events(curated_dir)
+    write_parquet(gm, features_dir / "games_meta.parquet")

@@ -5,15 +5,14 @@ from dataclasses import dataclass
 
 import polars as pl
 
+from bbgamble.pbp.lineup_state import build_lineups_state_machine
+from bbgamble.pbp.stint_segment import attach_stint_ids
+
 
 def _stable_hash(parts: list[str]) -> str:
     h = hashlib.blake2b(digest_size=16)
     h.update("|".join(parts).encode("utf-8"))
     return h.hexdigest()
-
-
-def _lineup_id(team_id: str, player_ids: list[str]) -> str:
-    return _stable_hash(["lineup", team_id] + sorted(player_ids))
 
 
 @dataclass(frozen=True)
@@ -24,63 +23,11 @@ class StintQuality:
     unresolved: bool
 
 
-def build_stints_and_lineups(
-    events: pl.DataFrame, *, lookahead_stints: int
-) -> tuple[pl.DataFrame, pl.DataFrame]:
-    """
-    Segment events into stints at substitution boundaries (and period boundaries),
-    then infer 5-man lineups per team via lookahead/backfill.
-
-    Output:
-    - stints: one row per stint per game
-    - stints_lineups: one row per (stint, team) with inferred lineup_id and player_ids
-    """
-    required = {
-        "game_id",
-        "event_idx",
-        "period",
-        "team_id",
-        "player_id",
-        "is_sub_in",
-        "is_sub_out",
-    }
-    missing = required - set(events.columns)
-    if missing:
-        raise ValueError(f"events missing required columns: {sorted(missing)}")
-
-    ev = events.sort(["game_id", "event_idx"])
-
-    ev = ev.with_columns(
-        (
-            pl.col("is_sub_in").fill_null(False) | pl.col("is_sub_out").fill_null(False)
-        ).alias("_is_sub_boundary")
-    ).with_columns(
-        (pl.col("period") != pl.col("period").shift(1).over("game_id"))
-        .fill_null(True)
-        .alias("_is_period_boundary")
-    ).with_columns((pl.col("_is_sub_boundary") | pl.col("_is_period_boundary")).alias("_is_boundary"))
-
-    ev = ev.with_columns(pl.col("_is_boundary").cast(pl.Int32).cum_sum().over("game_id").alias("stint_num"))
-
-    stints = (
-        ev.group_by(["game_id", "stint_num"])
-        .agg(
-            pl.min("event_idx").alias("start_event_idx"),
-            pl.max("event_idx").alias("end_event_idx"),
-            pl.first("period").alias("period"),
-        )
-        .with_columns(
-            pl.concat_str(
-                [pl.col("game_id"), pl.lit(":"), pl.col("stint_num").cast(pl.Utf8)]
-            ).alias("stint_id")
-        )
-        .select(["stint_id", "game_id", "stint_num", "period", "start_event_idx", "end_event_idx"])
-        .sort(["game_id", "stint_num"])
-    )
-
+def _lookahead_lineups(
+    ev: pl.DataFrame, stints: pl.DataFrame, *, lookahead_stints: int
+) -> pl.DataFrame:
     observed = (
-        ev.join(stints, on=["game_id", "stint_num"], how="left")
-        .filter(pl.col("player_id").is_not_null() & pl.col("team_id").is_not_null())
+        ev.filter(pl.col("player_id").is_not_null() & pl.col("team_id").is_not_null())
         .group_by(["stint_id", "game_id", "stint_num", "team_id"])
         .agg(pl.col("player_id").unique().alias("observed_player_ids"))
         .sort(["game_id", "stint_num", "team_id"])
@@ -179,7 +126,7 @@ def build_stints_and_lineups(
         .alias("lineup_id")
     )
 
-    stints_lineups = inferred.select(
+    return inferred.select(
         "stint_id",
         "game_id",
         "stint_num",
@@ -191,6 +138,90 @@ def build_stints_and_lineups(
         pl.col("_backfilled").alias("backfilled"),
         pl.col("_unresolved").alias("unresolved"),
         (pl.col("_unresolved").not_()).alias("fully_observed"),
+    ).with_columns(pl.lit("lookahead").alias("lineup_mechanism"))
+
+
+def _merge_lineups_state_and_lookahead(sm: pl.DataFrame, fb: pl.DataFrame) -> pl.DataFrame:
+    """Where state machine row is unresolved, fill from lookahead table."""
+    fb2 = fb.select(
+        "stint_id",
+        "team_id",
+        pl.col("lineup_id").alias("_fb_lid"),
+        pl.col("player_ids").alias("_fb_pids"),
+        pl.col("unresolved").alias("_fb_unres"),
+        pl.col("forward_filled").alias("_fb_ff"),
+        pl.col("backfilled").alias("_fb_bf"),
+    )
+    j = sm.with_columns(pl.col("unresolved").alias("_sm_unres")).join(
+        fb2, on=["stint_id", "team_id"], how="left"
+    )
+    unresolved_new = (
+        pl.when(pl.col("_sm_unres"))
+        .then(pl.col("_fb_unres").fill_null(True))
+        .otherwise(pl.col("unresolved"))
+    )
+    return (
+        j.with_columns(
+            pl.when(pl.col("_sm_unres"))
+            .then(pl.col("_fb_lid"))
+            .otherwise(pl.col("lineup_id"))
+            .alias("lineup_id"),
+            pl.when(pl.col("_sm_unres"))
+            .then(pl.col("_fb_pids"))
+            .otherwise(pl.col("player_ids"))
+            .alias("player_ids"),
+            unresolved_new.alias("unresolved"),
+            pl.when(pl.col("_sm_unres"))
+            .then(pl.col("_fb_ff"))
+            .otherwise(pl.col("forward_filled"))
+            .alias("forward_filled"),
+            pl.when(pl.col("_sm_unres"))
+            .then(pl.col("_fb_bf"))
+            .otherwise(pl.col("backfilled"))
+            .alias("backfilled"),
+            unresolved_new.fill_null(False).not_().alias("fully_observed"),
+            pl.when(pl.col("_sm_unres") & pl.col("_fb_unres").not_())
+            .then(pl.lit("lookahead_fallback"))
+            .otherwise(pl.lit("state_machine"))
+            .alias("lineup_mechanism"),
+        )
+        .drop("_sm_unres", "_fb_lid", "_fb_pids", "_fb_unres", "_fb_ff", "_fb_bf")
     )
 
-    return stints, stints_lineups
+
+def build_stints_and_lineups(
+    events: pl.DataFrame,
+    *,
+    lookahead_stints: int,
+    use_state_machine: bool = True,
+    lookahead_fallback: bool = True,
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """
+    Segment stints via attach_stint_ids; lineups via state machine with optional lookahead fallback.
+    """
+    required = {
+        "game_id",
+        "event_idx",
+        "period",
+        "team_id",
+        "player_id",
+        "is_sub_in",
+        "is_sub_out",
+    }
+    missing = required - set(events.columns)
+    if missing:
+        raise ValueError(f"events missing required columns: {sorted(missing)}")
+
+    ev, stints = attach_stint_ids(events)
+
+    if use_state_machine:
+        sm = build_lineups_state_machine(ev, stints)
+        if lookahead_fallback:
+            fb = _lookahead_lineups(ev, stints, lookahead_stints=lookahead_stints)
+            out = _merge_lineups_state_and_lookahead(sm, fb)
+        else:
+            out = sm
+        return stints, out
+
+    fb = _lookahead_lineups(ev, stints, lookahead_stints=lookahead_stints)
+    return stints, fb

@@ -16,13 +16,13 @@ def _watermark_path(data_dir: Path) -> Path:
 
 
 def update_incremental() -> None:
-     """
-     Incremental update v1: re-run ingest/build/splits using season partitions,
-     skipping raw partitions already present unless overwrite is set via ingest command.
- 
-     This is a safe starting point; later we’ll switch to true game-date watermarks
-     once upstream exposes reliable game_date columns.
-     """
+    """
+    Incremental update v1: re-run ingest/build/splits using season partitions,
+    skipping raw partitions already present unless overwrite is set via ingest command.
+
+    This is a safe starting point; later we’ll switch to true game-date watermarks
+    once upstream exposes reliable game_date columns.
+    """
     s = get_settings()
     ensure_dirs()
     data_dir = s.data_dir

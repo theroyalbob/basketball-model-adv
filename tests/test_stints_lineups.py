@@ -32,3 +32,50 @@ def test_stint_segmentation_and_lineup_inference_smoke():
     left = stints_lineups.select(["stint_id", "team_id", "lineup_id"]).to_dicts()
     right = stints_lineups2.select(["stint_id", "team_id", "lineup_id"]).to_dicts()
     assert left == right
+
+
+def test_each_stint_has_full_lineup_when_each_team_logs_five_distinct_players():
+    """
+    Guardrail: when every stint observes at least five distinct players per team,
+    lineups should resolve (lineup_id set, unresolved False).
+
+    Real PBP often violates the precondition (sparse ticks, bad subs); this does not prove
+    production coverage—only that the merge of state machine + lookahead can fill lineups here.
+    """
+    rows: list[dict] = []
+    eid = 0
+    for half in range(2):
+        period = half + 1
+        offset = half * 5
+        for i in range(5):
+            rows.append(
+                {
+                    "game_id": "g_full",
+                    "event_idx": eid,
+                    "period": period,
+                    "team_id": "A",
+                    "player_id": f"a{offset + i + 1}",
+                    "is_sub_in": False,
+                    "is_sub_out": False,
+                }
+            )
+            eid += 1
+            rows.append(
+                {
+                    "game_id": "g_full",
+                    "event_idx": eid,
+                    "period": period,
+                    "team_id": "B",
+                    "player_id": f"b{offset + i + 1}",
+                    "is_sub_in": False,
+                    "is_sub_out": False,
+                }
+            )
+            eid += 1
+    df = pl.DataFrame(rows)
+    stints, stints_lineups = build_stints_and_lineups(df, lookahead_stints=2)
+
+    assert stints.height == 2, "period change should yield two stints"
+    assert stints_lineups.filter(pl.col("unresolved")).height == 0
+    assert stints_lineups.filter(pl.col("lineup_id").is_null()).height == 0
+    assert (stints_lineups["player_ids"].list.len() == 5).all()
