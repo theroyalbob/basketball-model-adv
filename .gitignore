@@ -5,6 +5,7 @@
  .ruff_cache/
  .mypy_cache/
  .DS_Store
+ .data/
  
  # Secrets
  .env
